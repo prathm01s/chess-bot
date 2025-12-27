@@ -1,0 +1,5 @@
+gymnasium
+rware
+torch
+numpy
+imageio
