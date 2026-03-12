@@ -7,8 +7,54 @@ import gymnasium as gym
 from torch.utils.tensorboard import SummaryWriter
 
 import rware
+from rware.warehouse import Direction
 from warehouse_wrapper import WarehouseAnalyticsWrapper
 from mappo_models import MAPPO_Actor, MAPPO_Critic
+
+def get_action_masks(env):
+    """
+    Computes an explicit Action Mask for each agent at the current timestep.
+    Mask rules:
+        Valid (1) normally.
+        Invalid (0) if the action is FORWARD (1) and executing it results in:
+            a) Immediate boundary/wall collision.
+            b) Immediate collision with another static agent's current position.
+    """
+    unwrapped = env.unwrapped
+    grid_size = unwrapped.grid_size
+    
+    # Store static agent positions
+    agent_positions = set((a.x, a.y) for a in unwrapped.agents)
+    masks = []
+    
+    for agent in unwrapped.agents:
+        # Default all 5 RWARE discrete actions to Valid (1.0)
+        mask = np.ones(5, dtype=np.float32)
+        
+        # Extrapolate target location for a potential FORWARD move
+        tx, ty = agent.x, agent.y
+        if agent.dir == Direction.UP:
+            ty -= 1
+        elif agent.dir == Direction.DOWN:
+            ty += 1
+        elif agent.dir == Direction.LEFT:
+            tx -= 1
+        elif agent.dir == Direction.RIGHT:
+            tx += 1
+            
+        # Check boundary violation (grid_size[0] is height/y-axis, grid_size[1] is width/x-axis)
+        out_of_bounds = (tx < 0 or tx >= grid_size[1] or ty < 0 or ty >= grid_size[0])
+        
+        # Check static agent collision
+        hit_agent = (tx, ty) in agent_positions
+        
+        if out_of_bounds or hit_agent:
+            # Mask out the FORWARD action (index 1 in RWARE Action space)
+            mask[1] = 0.0
+            
+        masks.append(mask)
+        
+    return masks
 
 def get_augmented_obs(obs_list, num_agents):
     augmented = []
@@ -22,7 +68,7 @@ def get_augmented_obs(obs_list, num_agents):
 class MAPPORolloutBuffer:
     """
     Centralized Rollout Buffer designed for CTDE architectures.
-    Stores individual observations for the Actors, 
+    Stores individual observations and masks for the Actors, 
     and a global joint state + team rewards for the Centralized Critic.
     """
     def __init__(self, num_agents: int, num_steps: int, obs_dim: int, joint_obs_dim: int, action_dim: int):
@@ -31,6 +77,7 @@ class MAPPORolloutBuffer:
         
         # Individual storage for Actors
         self.observations = [np.zeros((num_steps, obs_dim), dtype=np.float32) for _ in range(num_agents)]
+        self.action_masks = [np.zeros((num_steps, action_dim), dtype=np.float32) for _ in range(num_agents)]
         self.actions = [np.zeros((num_steps,), dtype=np.float32) for _ in range(num_agents)]
         self.log_probs = [np.zeros((num_steps,), dtype=np.float32) for _ in range(num_agents)]
         
@@ -43,10 +90,11 @@ class MAPPORolloutBuffer:
         self.indiv_rewards_log = [np.zeros((num_steps,), dtype=np.float32) for _ in range(num_agents)]
         self.step = 0
         
-    def store(self, obs: list, joint_obs: np.ndarray, actions: list, log_probs: list, 
+    def store(self, obs: list, masks: list, joint_obs: np.ndarray, actions: list, log_probs: list, 
               rewards: list, team_value: float, done: bool):
         for i in range(self.num_agents):
             self.observations[i][self.step] = obs[i]
+            self.action_masks[i][self.step] = masks[i]
             self.actions[i][self.step] = actions[i]
             self.log_probs[i][self.step] = log_probs[i]
             self.indiv_rewards_log[i][self.step] = rewards[i]
@@ -116,6 +164,7 @@ class MAPPOTrainer:
         
         # 3. Compile local Actor data batches across all agents
         b_obs_list = []
+        b_masks_list = []
         b_actions_list = []
         b_log_probs_list = []
         
@@ -126,21 +175,26 @@ class MAPPOTrainer:
             aug_b_obs = np.concatenate([buffer.observations[i], one_hot], axis=-1)
             
             b_obs_list.append(aug_b_obs)
+            b_masks_list.append(buffer.action_masks[i])
             b_actions_list.append(buffer.actions[i])
             b_log_probs_list.append(buffer.log_probs[i])
             
         b_obs_all = torch.tensor(np.concatenate(b_obs_list, axis=0), dtype=torch.float32).to(self.device)
+        b_masks_all = torch.tensor(np.concatenate(b_masks_list, axis=0), dtype=torch.float32).to(self.device)
         b_actions_all = torch.tensor(np.concatenate(b_actions_list, axis=0), dtype=torch.float32).to(self.device)
         b_log_probs_all = torch.tensor(np.concatenate(b_log_probs_list, axis=0), dtype=torch.float32).to(self.device)
         
+        # Duplicate advantages for each agent.
+        # PyTorch `.repeat(num_agents)` directly maps `[a0..aT]` -> `[a0..aT, a0..aT]` seamlessly aligning
+        # with our array concatenation ordering (Agent 0 first entirely, then Agent 1 entirely).
         b_advantages_all = b_advantages.repeat(self.num_agents)
         
         pg_losses = []
         v_losses = []
         
         for epoch in range(num_epochs):
-            # Update Actor — no masking yet, just raw logits
-            _, new_log_probs, entropy = self.actor(b_obs_all, b_actions_all)
+            # Update Shared Actor using Local Observations and explicit specific Action Masks
+            _, new_log_probs, entropy = self.actor(b_obs_all, b_masks_all, b_actions_all)
             
             ratio = torch.exp(new_log_probs - b_log_probs_all)
             pg_loss1 = b_advantages_all * ratio
@@ -199,19 +253,23 @@ def main():
     
     for iteration in range(1, num_iterations + 1):
         for step in range(num_steps):
+            # Compute action masks ensuring collision avoidance
+            masks = get_action_masks(env)
+            
             # Form Global Joint State by globally concatenating
             joint_obs = np.concatenate(obs, axis=0)
             
             aug_obs_list = get_augmented_obs(obs, num_agents)
             aug_obs_tensor = torch.tensor(aug_obs_list, dtype=torch.float32).to(trainer.device)
+            masks_tensor = torch.tensor(np.array(masks), dtype=torch.float32).to(trainer.device)
             joint_obs_tensor = torch.tensor(joint_obs, dtype=torch.float32).unsqueeze(0).to(trainer.device)
             
             with torch.no_grad():
                 # Value calculation from Centralized Critic
                 team_value = trainer.critic(joint_obs_tensor).squeeze(0).cpu().numpy()[0]
                 
-                # Action sampling from Decentralized Actor (no masking)
-                actions_tensor, log_probs_tensor, _ = trainer.actor(aug_obs_tensor)
+                # Action sampling from masked Decentralized Actor
+                actions_tensor, log_probs_tensor, _ = trainer.actor(aug_obs_tensor, masks_tensor)
                 
             actions = actions_tensor.cpu().numpy().tolist()
             log_probs = log_probs_tensor.cpu().numpy().tolist()
@@ -219,7 +277,7 @@ def main():
             next_obs, rewards, terminated, truncated, info = env.step(actions)
             done = terminated or truncated
             
-            buffer.store(obs, joint_obs, actions, log_probs, rewards, team_value, done)
+            buffer.store(obs, masks, joint_obs, actions, log_probs, rewards, team_value, done)
             obs = next_obs
             
             if done:
