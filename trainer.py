@@ -20,7 +20,8 @@ def get_action_masks(env):
     Returns: list of arrays of shape (action_dim,) for each agent.
     """
     masks = []
-    grid_size = env.unwrapped.grid_size  # (cols, rows)
+    # NOTE: grid_size returns (columns, rows) not (rows, columns)
+    grid_size = env.unwrapped.grid_size
     
     for idx, agent in enumerate(env.agents):
         # 0: NOOP, 1: FORWARD, 2: LEFT, 3: RIGHT, 4: TOGGLE_LOAD
