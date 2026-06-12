@@ -43,7 +43,7 @@ The repository contains several logs detailing the trial-and-error progression o
 *   `finalStrategyResults.md`: Final evaluation of the tuned hyperparameter strategy.
 *   `technicalDeepDive.md`: Technical deep-dive on the neural network layer and mathematical implementation details.
 
-## Results & Conclusions: The Journey to 500 Deliveries
+## Results & Conclusions
 
 Solving the RWARE environment required overcoming several complex Multi-Agent Reinforcement Learning failure modes. Here is the progression of the models, the failure states they fell into, and the engineering solutions implemented to fix them.
 
